@@ -1,1 +1,3 @@
 apk_extract/
+__pycache__/
+*.pyc

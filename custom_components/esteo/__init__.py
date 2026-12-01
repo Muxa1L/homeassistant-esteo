@@ -37,9 +37,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         config_entry=entry,
     )
     coordinator.set_entry_update_callback(
-        lambda: _persist_entry(hass, entry, coordinator._entry_data)
+        lambda: _persist_tokens(hass, entry, coordinator)
     )
     await coordinator.async_config_entry_first_refresh()
+    # Re-persist in case tokens were rotated during the first refresh
+    _persist_tokens(hass, entry, coordinator)
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
     # Near-real-time push updates (graceful fallback to polling if unavailable)
@@ -49,11 +51,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-def _persist_entry(hass: HomeAssistant, entry: ConfigEntry, data: dict) -> None:
-    """Persist coordinator-side credential updates into entry.data."""
-    if entry.data == data:
-        return
-    hass.config_entries.async_update_entry(entry, data=dict(data))
+def _persist_tokens(hass: HomeAssistant, entry: ConfigEntry, coordinator) -> None:
+    """Persist coordinator-side credential updates into entry.data.
+
+    Only writes when something actually changed, to avoid reload storms
+    (async_reload_entry listens for entry updates). Works even when
+    entry.data is immutable (HA >= 2025.x): we build a new dict from the
+    CURRENT entry.data plus the fresh credentials.
+    """
+    tokens = coordinator._token_snapshot()
+    user_token = coordinator._entry_data.get("user_token")
+    account_id = coordinator.account_id
+    new_data = dict(entry.data)
+    changed = False
+
+    def _set(key: str, value) -> None:
+        nonlocal changed
+        if value is not None and new_data.get(key) != value:
+            new_data[key] = value
+            changed = True
+
+    _set("access_token", tokens.get("access_token"))
+    _set("refresh_token", tokens.get("refresh_token"))
+    _set("expires_at", tokens.get("expires_at"))
+    _set("user_token", user_token)
+    _set("account_id", account_id)
+    if changed:
+        hass.config_entries.async_update_entry(entry, data=new_data)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
