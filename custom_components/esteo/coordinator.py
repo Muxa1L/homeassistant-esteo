@@ -74,15 +74,20 @@ class EsteoCoordinator(DataUpdateCoordinator[VehicleState]):
         session = async_get_clientsession(hass)
         self._session = session
 
+        # Authoritative in-memory token state. entry.data is immutable from
+        # HA 2025.x onward (async_update_entry no longer mutates it), so we
+        # keep tokens here and persist them back to the entry ourselves.
+        self._tokens: dict[str, Any] = {
+            "access_token": entry_data.get(CONF_ACCESS_TOKEN) or "",
+            "refresh_token": entry_data.get(CONF_REFRESH_TOKEN) or "",
+            "expires_at": int(entry_data.get(CONF_EXPIRES_AT) or 0),
+        }
+        self._persisted_tokens: dict[str, Any] = dict(self._tokens)
         self._esteo: EsteoClient | None = None
         if self._auth_method == AUTH_METHOD_OAUTH:
             self._esteo = EsteoClient(
                 session,
-                token_provider=lambda: {
-                    CONF_ACCESS_TOKEN: self._entry_data.get(CONF_ACCESS_TOKEN),
-                    CONF_REFRESH_TOKEN: self._entry_data.get(CONF_REFRESH_TOKEN),
-                    CONF_EXPIRES_AT: self._entry_data.get(CONF_EXPIRES_AT),
-                },
+                token_provider=self._token_snapshot,
                 token_updater=self._store_oauth_tokens,
                 relogin_handler=self._relogin_oauth,
             )
@@ -166,15 +171,28 @@ class EsteoCoordinator(DataUpdateCoordinator[VehicleState]):
             self._tsp._task_id = None
             return result
 
+    def _token_snapshot(self) -> dict[str, Any]:
+        """Current OAuth tokens (copy — safe to hand to EsteoClient)."""
+        return dict(self._tokens)
+
     def _store_oauth_tokens(self, tokens: dict[str, Any]) -> None:
-        """Persist refreshed OAuth tokens into the config entry data."""
-        self._entry_data.update(
-            {
-                CONF_ACCESS_TOKEN: tokens["access_token"],
-                CONF_REFRESH_TOKEN: tokens["refresh_token"],
-                CONF_EXPIRES_AT: tokens["expires_at"],
-            }
-        )
+        """Persist refreshed OAuth tokens (in-memory + entry.data).
+
+        Hydra rotates refresh tokens on every use, so a successfully used
+        refresh token MUST be replaced everywhere immediately — otherwise a
+        later reload would reuse the stale (now revoked) one and Hydra
+        answers 400 invalid_grant.
+        """
+        self._tokens = {
+            "access_token": tokens["access_token"],
+            "refresh_token": tokens.get("refresh_token")
+            or self._tokens.get("refresh_token", ""),
+            "expires_at": int(tokens.get("expires_at") or 0),
+        }
+        # keep the legacy mirror in entry_data for any direct readers
+        self._entry_data[CONF_ACCESS_TOKEN] = self._tokens["access_token"]
+        self._entry_data[CONF_REFRESH_TOKEN] = self._tokens["refresh_token"]
+        self._entry_data[CONF_EXPIRES_AT] = self._tokens["expires_at"]
         # ask HA to persist (entry object set after coordinator construction)
         if (updater := getattr(self, "_entry_update", None)) is not None:
             updater()
@@ -190,6 +208,16 @@ class EsteoCoordinator(DataUpdateCoordinator[VehicleState]):
                 None,
                 "TSP token was rejected; using 'direct token' setup — "
                 "update the token in integration settings.",
+            )
+        # If the Esteo OAuth session itself is dead (e.g. Hydra returned
+        # invalid_grant), login_tsp would fail with a confusing error and
+        # could trigger another reactive re-login loop. Surface it as a
+        # re-auth request instead.
+        tokens = self._token_snapshot()
+        if not tokens.get("access_token") and not tokens.get("refresh_token"):
+            raise EsteoReauthRequired(
+                "Esteo OAuth tokens are missing/expired — re-authenticate "
+                "the integration (or re-add phone/password in options)."
             )
         creds = await self._esteo.login_tsp()
         user_token = creds.get("userToken")
@@ -232,10 +260,9 @@ class EsteoCoordinator(DataUpdateCoordinator[VehicleState]):
             raise EsteoReauthRequired(
                 f"Stored credentials were rejected during re-login: {err}"
             ) from err
-        # Persist new OAuth tokens
-        self._entry_data[CONF_ACCESS_TOKEN] = tokens["access_token"]
-        self._entry_data[CONF_REFRESH_TOKEN] = tokens.get("refresh_token", "")
-        self._entry_data[CONF_EXPIRES_AT] = tokens["expires_at"]
+        # Persist new OAuth tokens (single authoritative path — also updates
+        # the in-memory token state used by EsteoClient)
+        self._store_oauth_tokens(tokens)
         # The EsteoClient now has a valid access token; refresh TSP too
         await self._relogin_tsp()
         return tokens
