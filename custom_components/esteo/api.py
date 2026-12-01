@@ -301,18 +301,125 @@ class EsteoClient:
         raise EsteoApiError(f"Unexpected garage response: {data!r:.300}")
 
     async def login_tsp(self) -> dict[str, Any]:
-        """Exchange the OAuth token for Chery TSP credentials (userToken/accountId)."""
+        """Exchange the OAuth token for Chery TSP credentials (userToken/accountId).
+
+        The login response may omit accountId — in that case it is fetched
+        from GET /telematics/v1/chery/account (accountId/token/taskId), which
+        is what the app does too (cheryAccountControllerGetInfoTelematicsUser).
+        """
         token = await self._access_token()
         data = await self._request(
             "POST", "/telematics/v1/chery/account/login", json_body={"token": token}
         )
+        creds = data
         if isinstance(data, dict) and not (
             "userToken" in data or "accountId" in data
         ):
             for key in ("data", "body"):
                 if isinstance(data.get(key), dict):
+                    creds = data[key]
+        if not isinstance(creds, dict):
+            creds = {}
+        if not creds.get("accountId"):
+            try:
+                info = await self.get_account_info()
+                # live shape: {"tUserId": 225637} (the app calls it accountId)
+                acc = info.get("accountId") or info.get("tUserId")
+                if acc:
+                    creds = {**creds, "accountId": acc}
+                    _LOGGER.debug("accountId filled in from account info endpoint")
+            except EsteoApiError as err:
+                _LOGGER.debug("Account info endpoint failed: %s", err)
+        return creds
+
+    async def get_account_info(self) -> dict[str, Any]:
+        """GET /telematics/v1/chery/account → {'tUserId': …} (numeric TSP user id).
+
+        tUserId doubles as the MQTT username and the checkPassword tUserId.
+        """
+        data = await self._request("GET", "/telematics/v1/chery/account")
+        if isinstance(data, dict) and "tUserId" not in data and "accountId" not in data:
+            for key in ("data", "body"):
+                if isinstance(data.get(key), dict):
                     return data[key]
-        return data
+        return data or {}
+
+    # ------------------------------------------------------------------
+    # Read-only activation-state diagnostics (used by live_check --diagnose)
+    # ------------------------------------------------------------------
+    async def check_vin(self, vin: str) -> Any:
+        """GET /telematics/v1/chery/vehicle/check-vin — VIN/telematics state."""
+        return await self._request(
+            "GET", "/telematics/v1/chery/vehicle/check-vin", params={"vin": vin}
+        )
+
+    async def get_vehicle_authority(self, vin: str) -> Any:
+        """GET /telematics/v1/chery/vehicle/authority — binding/permission state."""
+        return await self._request(
+            "GET", "/telematics/v1/chery/vehicle/authority", params={"vin": vin}
+        )
+
+    async def get_sim_state(self, vin: str) -> Any:
+        """GET /telematics/v1/chery/vehicle/sim-state — telematics SIM status."""
+        return await self._request(
+            "GET", "/telematics/v1/chery/vehicle/sim-state", params={"vin": vin}
+        )
+
+    async def get_permissions(self, vin: str) -> Any:
+        """GET /telematics/v1/chery/vehicle/permissions — shared-access list."""
+        return await self._request(
+            "GET", "/telematics/v1/chery/vehicle/permissions", params={"vin": vin}
+        )
+
+    async def get_remote_control_items(self, vin: str) -> Any:
+        """GET /telematics/v1/chery/vehicle/remote-control/items — capabilities."""
+        return await self._request(
+            "GET",
+            "/telematics/v1/chery/vehicle/remote-control/items",
+            params={"vin": vin},
+        )
+
+    async def activate_telematics(self, body: dict[str, Any]) -> Any:
+        """POST /telematics/v1/chery/account — the activation call.
+
+        Body shape comes from the app's activation wizard (VIN, activation
+        card code, dealer…). Send a best-guess body and read the NestJS
+        validation error — it enumerates the required fields.
+        """
+        return await self._request(
+            "POST", "/telematics/v1/chery/account", json_body=body
+        )
+
+    async def unbind_telematics(self, vin: str, pin: str) -> Any:
+        """POST /telematics/v1/chery/vehicle/unbind — the app's
+        «Отвязать телематику» (full telematics deactivation).
+
+        Body: {vin, password} where password is the CONTROL PIN.
+        Removes the telematics account remnants so a fresh activation
+        can succeed (otherwise activate fails with 'already exists').
+        """
+        return await self._request(
+            "POST", "/telematics/v1/chery/vehicle/unbind",
+            json_body={"vin": vin, "password": pin},
+        )
+
+    async def add_vehicle_authority(self, body: dict[str, Any]) -> Any:
+        """POST /telematics/v1/chery/vehicle/authority — the app's
+        «Поделиться доступом» (share access) flow.
+
+        Body: {phone, userId, password, vin, authorityList, startTime,
+        endTime}. Can be attempted with one's own phone to re-create a
+        lost vehicle binding (account exists, binding missing).
+        """
+        return await self._request(
+            "POST", "/telematics/v1/chery/vehicle/authority", json_body=body
+        )
+
+    async def telematics_logout(self) -> Any:
+        """POST /telematics/v1/chery/account/logout — backend logout (diagnostic)."""
+        return await self._request(
+            "POST", "/telematics/v1/chery/account/logout", json_body={}
+        )
 
     async def get_task(self, vin: str) -> dict[str, Any]:
         """Return {'taskId', 'taskIdCreatedAt'} for the vehicle."""
@@ -548,6 +655,34 @@ class CheryTspClient:
             if "taskId" in payload:
                 return payload
         return payload if isinstance(payload, dict) else {}
+
+    async def change_password(self, new_pin: str, t_user_id: int, task_id: str) -> Any:
+        """Change the control PIN (TSP changePassword, needs taskId from check).
+
+        POST /asc/controlPasswordManage/changePassword
+        Body: vin, tUserId, channelId, taskId, newPassword, type (0=NumericPass).
+        """
+        return await self._post("/asc/controlPasswordManage/changePassword", {
+            "vin": self._vin,
+            "tUserId": t_user_id,
+            "channelId": TSP_CHANNEL_ID,
+            "taskId": task_id,
+            "newPassword": new_pin,
+            "type": 0,
+        })
+
+    async def retrieve_password(self, pin: str, t_user_id: int) -> Any:
+        """TSP 'retrieve/reset password' flow (POST /controlPasswordManage/retrievePassword).
+
+        Body: vin, tUserId, channelId, password. Semantics uncertain —
+        dump the raw response for analysis.
+        """
+        return await self._post("/asc/controlPasswordManage/retrievePassword", {
+            "vin": self._vin,
+            "tUserId": t_user_id,
+            "channelId": TSP_CHANNEL_ID,
+            "password": pin,
+        })
 
     async def send_command(self, path: str, extra: dict[str, Any] | None = None) -> Any:
         """Send a signed command POST to the TSP."""

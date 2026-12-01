@@ -26,6 +26,7 @@ from .const import (
     CONF_ACCOUNT_ID,
     CONF_AUTH_METHOD,
     CONF_CONTROL_PIN,
+    CONF_ENABLE_MQTT,
     CONF_EXPIRES_AT,
     CONF_PASSWORD,
     CONF_PHONE,
@@ -423,6 +424,16 @@ class EsteoOptionsFlow(config_entries.OptionsFlow):
                     self._entry, data=new_data
                 )
 
+            # MQTT push feature flag (opt-in, experimental) — persisted into
+            # entry data so the coordinator sees it after the reload
+            enable_mqtt = bool(user_input.get(CONF_ENABLE_MQTT, False))
+            if enable_mqtt != bool(self._entry.data.get(CONF_ENABLE_MQTT)):
+                new_data = dict(self._entry.data)
+                new_data[CONF_ENABLE_MQTT] = enable_mqtt
+                self.hass.config_entries.async_update_entry(
+                    self._entry, data=new_data
+                )
+
             return self.async_create_entry(
                 title="", data={CONF_SCAN_INTERVAL: scan_interval}
             )
@@ -439,6 +450,15 @@ class EsteoOptionsFlow(config_entries.OptionsFlow):
                 CONF_CONTROL_PIN,
                 description={"suggested_value": self._entry.data.get(CONF_CONTROL_PIN)},
             ): str,
+            vol.Optional(
+                CONF_ENABLE_MQTT,
+                default=bool(self._entry.data.get(CONF_ENABLE_MQTT, False)),
+                description={
+                    "suggested_value": bool(
+                        self._entry.data.get(CONF_ENABLE_MQTT, False)
+                    )
+                },
+            ): bool,
         }
         if self._entry.data.get(CONF_AUTH_METHOD) == AUTH_METHOD_DIRECT:
             schema[

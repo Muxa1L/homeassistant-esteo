@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import timedelta
@@ -27,6 +28,7 @@ from .const import (
     CONF_ACCESS_TOKEN,
     CONF_ACCOUNT_ID,
     CONF_CONTROL_PIN,
+    CONF_ENABLE_MQTT,
     CONF_EXPIRES_AT,
     CONF_PASSWORD,
     CONF_PHONE,
@@ -39,6 +41,7 @@ from .const import (
     MIN_SCAN_INTERVAL_SEC,
 )
 from .models import VehicleState
+from .mqtt_client import EsteoMqttClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -91,6 +94,8 @@ class EsteoCoordinator(DataUpdateCoordinator[VehicleState]):
             relogin_handler=self._relogin_tsp,
         )
         self._task_id_ts: float = 0.0
+        self._mqtt: EsteoMqttClient | None = None
+        self._push_lock = asyncio.Lock()
 
         super().__init__(
             hass,
@@ -110,11 +115,16 @@ class EsteoCoordinator(DataUpdateCoordinator[VehicleState]):
         return bool(self._entry_data.get(CONF_CONTROL_PIN))
 
     async def ensure_task_id(self) -> None:
-        """Ensure a valid taskId (from PIN check) for command authorization."""
+        """Ensure a FRESH taskId (from PIN check) for command authorization.
+
+        The TSP ROTATES the taskId after every command — the official app
+        re-fetches it after each completed command (setNewTaskId). Reusing a
+        consumed taskId looks like a replay attack and may trigger the TSP's
+        protective unbind. Therefore: NO caching — check the PIN right before
+        every command.
+        """
         if not self.has_control_pin:
             raise TspError(None, "No control PIN configured — add it in integration options")
-        if self._tsp._task_id and (time.time() - self._task_id_ts) < 3600:
-            return  # taskId still fresh (< 1 hour)
         pin = self._entry_data[CONF_CONTROL_PIN]
         # OAuth mode: use the Esteo backend endpoint; direct mode: use the TSP endpoint
         if self._esteo is not None:
@@ -131,26 +141,30 @@ class EsteoCoordinator(DataUpdateCoordinator[VehicleState]):
         if not task_id:
             raise TspError(None, f"Control PIN check returned no taskId: {result!r:.200}")
         self._tsp.set_task_id(task_id)
-        self._task_id_ts = time.time()
-        _LOGGER.debug("TaskId obtained for %s", self.vin)
+        _LOGGER.debug("Fresh taskId obtained for %s", self.vin)
 
     async def execute_command(self, coro_factory) -> Any:
         """Execute a TSP command. coro_factory: zero-arg callable → coroutine.
 
-        Ensures TSP credentials and a fresh taskId, then runs the command;
-        on failure refreshes the taskId and retries once (a coroutine cannot
-        be re-awaited, hence the factory).
+        Always checks the PIN for a FRESH taskId (the TSP rotates the taskId
+        after each command; a reused one looks like a replay attack), then
+        invalidates it after the command so the next command re-checks.
+        A coroutine cannot be re-awaited, hence the factory.
         """
         await self.ensure_tsp_credentials()
         await self.ensure_task_id()
         try:
-            return await coro_factory()
+            result = await coro_factory()
+            # taskId is consumed — the app refreshes it after every command
+            self._tsp._task_id = None
+            return result
         except TspError as err:
-            # taskId might have expired — refresh it and retry once
-            _LOGGER.debug("Command failed (%s) — refreshing taskId and retrying", err.code)
+            _LOGGER.debug("Command failed (%s) — retrying once with a fresh taskId", err.code)
             self._tsp._task_id = None
             await self.ensure_task_id()
-            return await coro_factory()
+            result = await coro_factory()
+            self._tsp._task_id = None
+            return result
 
     def _store_oauth_tokens(self, tokens: dict[str, Any]) -> None:
         """Persist refreshed OAuth tokens into the config entry data."""
@@ -184,6 +198,7 @@ class EsteoCoordinator(DataUpdateCoordinator[VehicleState]):
         self._entry_data[CONF_USER_TOKEN] = user_token
         if creds.get("accountId") is not None:
             self._entry_data[CONF_ACCOUNT_ID] = self.account_id = creds["accountId"]
+            self.start_mqtt()  # accountId may have arrived just now
         if (updater := getattr(self, "_entry_update", None)) is not None:
             updater()
         _LOGGER.debug("TSP token refreshed for %s", self.vin)
@@ -264,8 +279,52 @@ class EsteoCoordinator(DataUpdateCoordinator[VehicleState]):
 
     async def async_unload(self) -> None:
         """Best-effort TSP logout (only for OAuth method)."""
+        self.stop_mqtt()
         if self._esteo is not None:
             try:
                 await self._esteo.logout_tsp()
             except Exception:  # noqa: BLE001
                 pass
+
+    # ------------------------------------------------------------------
+    # MQTT push (near-real-time updates)
+    # ------------------------------------------------------------------
+    def start_mqtt(self) -> None:
+        """Subscribe to the Chery MQTT push topic (needs accountId).
+
+        OPT-IN feature: does nothing unless entry_data['enable_mqtt'] is set.
+        Safe to call even when the broker is unreachable — the integration
+        gracefully falls back to polling.
+        """
+        if not self._entry_data.get(CONF_ENABLE_MQTT):
+            return  # feature flag: MQTT push disabled by default
+        if self._mqtt is not None or not self.account_id:
+            return
+        self._mqtt = EsteoMqttClient(
+            str(self.account_id), self.vin, self._handle_push_threadsafe
+        )
+        self._mqtt.start()
+
+    def stop_mqtt(self) -> None:
+        """Stop the MQTT listener (called on unload)."""
+        if self._mqtt is not None:
+            self._mqtt.stop()
+            self._mqtt = None
+
+    def _handle_push_threadsafe(self, service_type: str, data: dict) -> None:
+        """Bridge from the paho network thread onto the HA event loop."""
+        self._hass.add_job(self._handle_push, service_type, data)
+
+    async def _handle_push(self, service_type: str, data: dict) -> None:
+        """Merge a push payload (data-pool fields) into the current state."""
+        _LOGGER.debug("MQTT push serviceType=%s fields=%s", service_type, list(data))
+        current = self.data
+        if current is None or not current.raw:
+            return  # nothing to merge into — next poll will fetch a full state
+        merged = dict(current.raw)
+        merged.update(data)
+        state = VehicleState.from_data_pool(merged)
+        state.location_sharing_disabled = current.location_sharing_disabled
+        # command ACK metadata is exposed but not treated as a data-pool field
+        async with self._push_lock:
+            self.async_set_updated_data(state)

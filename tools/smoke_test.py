@@ -240,4 +240,86 @@ for name, fn in [
 ]:
     check(f"{name} is coroutine fn", _inspect.iscoroutinefunction(fn))
 
+# ================================================================ MQTT push
+mqtt_mod = load("mqtt_client")
+const_mod = load("const")
+
+# MQTT must be opt-in (feature flag) — see CONF_ENABLE_MQTT
+check("mqtt feature flag exists", const_mod.CONF_ENABLE_MQTT == "enable_mqtt")
+check("mqtt disabled by default", const_mod.DEFAULT_ENABLE_MQTT is False)
+
+# MD5(accountId + salt) — hexdigest is always 32 lowercase hex chars,
+# identical to Java's BigInteger(1, digest).toString(16) padded to 32.
+pw = mqtt_mod.derive_mqtt_password("123456")
+check("mqtt password is 32 hex", len(pw) == 32 and all(c in "0123456789abcdef" for c in pw))
+check(
+    "mqtt password matches reference",
+    pw == hashlib.md5(b"123456fa89db3abe8045919d70c6ed3cc65bc5").hexdigest(),
+)
+check(
+    "mqtt topic shape",
+    mqtt_mod.mqtt_topic("123456") == "app/10/123456/account/msgCenter/msg",
+)
+check(
+    "mqtt client id shape",
+    mqtt_mod.mqtt_client_id("123456") == "app_10_123456_homeassistant",
+)
+check(
+    "mqtt client id differs from phone app id",
+    mqtt_mod.mqtt_client_id("123456") != "app_10_123456",
+    detail="same-id connects would kick the Esteo app offline",
+)
+check("broker constant", mqtt_mod.MQTT_BROKER_HOST == "tspemqx-app.chery.ru")
+
+# certs shipped with the integration
+for cert in ("ca.pem", "client.pem", "client.key"):
+    check(
+        f"cert {cert} present",
+        (mqtt_mod.CERTS_DIR / cert).is_file(),
+        detail=str(mqtt_mod.CERTS_DIR / cert),
+    )
+
+# push envelope parsing (thread-callback shape)
+class _FakeMsg:
+    def __init__(self, payload: bytes) -> None:
+        self.payload = payload
+
+got: list[tuple[str, dict]] = []
+listener = mqtt_mod.EsteoMqttClient(
+    "123456", "TESTVIN", lambda st, data: got.append((st, data))
+)
+good = _FakeMsg(
+    b'{"aps":{"alert":"x"},"content":{"vin":"TESTVIN","type":1,'
+    b'"serviceType":"1105","msgId":"m1","data":{"doorLock":"0","result":"1"}}}'
+)
+listener._on_message(None, None, good)
+check(
+    "push parsed + dispatched",
+    got == [("1105", {"doorLock": "0", "result": "1"})],
+    detail=str(got),
+)
+
+bad_vin = _FakeMsg(
+    b'{"content":{"vin":"OTHERVIN","type":1,"serviceType":"1105","data":{"x":"1"}}}'
+)
+listener._on_message(None, None, bad_vin)
+check("push with foreign vin ignored", len(got) == 1)
+
+bad_type = _FakeMsg(
+    b'{"content":{"vin":"TESTVIN","type":2,"serviceType":"1105","data":{"x":"1"}}}'
+)
+listener._on_message(None, None, bad_type)
+check("push with type!=1 ignored", len(got) == 1)
+
+not_json = _FakeMsg(b"not json at all")
+listener._on_message(None, None, not_json)
+check("non-JSON push ignored", len(got) == 1)
+
+# merged push data must produce an updated state via the models parser
+if got:
+    merged = {"doorLock": "1", "engineState": "0"}
+    merged.update(got[0][1])
+    state2 = models.VehicleState.from_data_pool(merged)
+    check("push data merges into data pool", state2.doors_locked is True)
+
 print(f"\nAll {PASSED} checks passed.")

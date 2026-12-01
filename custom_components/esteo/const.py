@@ -35,6 +35,26 @@ TSP_CHANNEL_ID: Final = 10
 MQTT_PASSWORD_SALT: Final = "fa89db3abe8045919d70c6ed3cc65bc5"
 
 # ---------------------------------------------------------------------------
+# Chery TSP MQTT push (near-real-time state updates)
+#
+# Connection (reverse-engineered from ConfigController.kt + CVMqttOpt.java +
+# EnvDataSource RU_ENVIRONMENT_PRD row):
+#   broker    = ssl://tspemqx-app.chery.ru:8083   (mutual TLS, see certs/)
+#   username  = accountId
+#   password  = MD5(accountId + MQTT_PASSWORD_SALT) hex (32 chars)
+#   client_id = app_<channelId>_<accountId>
+#   topic     = app/<channelId>/<accountId>/account/msgCenter/msg
+#
+# Message envelope (CVBasePushBean):
+#   {"aps": {...}, "content": {"vin", "type" (=1 for state), "serviceType",
+#    "msgId", "data": {…data-pool fields…, "result", "resultTime"}}}
+# content.data fields use the SAME names as the realtime data pool — they can
+# be merged directly into the coordinator's raw state.
+# ---------------------------------------------------------------------------
+MQTT_BROKER_HOST: Final = "tspemqx-app.chery.ru"
+MQTT_BROKER_PORT: Final = 8083
+
+# ---------------------------------------------------------------------------
 # Config entry data keys
 # ---------------------------------------------------------------------------
 CONF_AUTH_METHOD: Final = "auth_method"
@@ -59,6 +79,12 @@ CONF_VEHICLE_NAME: Final = "vehicle_name"
 CONF_SCAN_INTERVAL: Final = "scan_interval"
 DEFAULT_SCAN_INTERVAL_SEC: Final = 300
 MIN_SCAN_INTERVAL_SEC: Final = 60
+
+# MQTT push is OPT-IN (experimental): the broker connection shares an account
+# session with the Esteo phone app, and there is suspicion it can interfere
+# with the app's telematics activation state. Enable at your own risk.
+CONF_ENABLE_MQTT: Final = "enable_mqtt"
+DEFAULT_ENABLE_MQTT: Final = False
 
 # ---------------------------------------------------------------------------
 # Raw flag → boolean mappings

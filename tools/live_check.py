@@ -12,14 +12,21 @@ With --commands it also opens an interactive REMOTE CONTROL test menu
 so every Phase 2 endpoint can be verified against the live car and the raw
 TSP responses inspected/calibrated.
 
+With --mqtt it connects to the Chery push broker (mutual TLS) and dumps
+every push message for ~3 minutes, so the connection parameters and
+message envelope can be verified live (e.g. while sending commands from
+the Esteo app on your phone).
+
 Usage:
     python tools/live_check.py --phone +79991234567 --password SECRET
     python tools/live_check.py --phone +79991234567 --password SECRET --loop
     python tools/live_check.py --phone +79991234567 --password SECRET --commands --pin 1234
+    python tools/live_check.py --phone +79991234567 --password SECRET --mqtt
     python tools/live_check.py --direct <USER_TOKEN> --vin <VIN> --commands --pin 1234
                                               # bypass Esteo (captured token)
 
 Requires: aiohttp  (pip install aiohttp)
+          paho-mqtt for --mqtt (pip install paho-mqtt)
 """
 
 from __future__ import annotations
@@ -63,12 +70,59 @@ def load(name: str):
 
 api = load("api")
 models = load("models")
+mqtt_mod = load("mqtt_client")
 
 
 def hr(title: str) -> None:
     print("\n" + "=" * 60)
     print(title)
     print("=" * 60)
+
+
+async def mqtt_listen(account_id, vin: str, minutes: float = 3.0) -> None:
+    """Connect to the Chery push broker and dump every message received."""
+    account_id = str(account_id)
+    hr(f"MQTT PUSH LISTENER — ssl://{mqtt_mod.MQTT_BROKER_HOST}:{mqtt_mod.MQTT_BROKER_PORT}")
+    print(
+        f"username:  {account_id}\n"
+        f"password:  {mqtt_mod.derive_mqtt_password(account_id)}\n"
+        f"client id: {mqtt_mod.mqtt_client_id(account_id, 'livetest')}\n"
+        f"topic:     {mqtt_mod.mqtt_topic(account_id)}\n"
+        f"vin:       {vin}"
+    )
+    got: list[str] = []
+
+    def on_push(service_type: str, data: dict) -> None:
+        print(f"\n--- PUSH serviceType={service_type} ---")
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        got.append(service_type)
+
+    client = mqtt_mod.EsteoMqttClient(
+        account_id, vin, on_push, client_suffix="livetest"
+    )
+    client.start()
+    print(
+        f"\nListening for ~{minutes:.0f} minutes "
+        "(send commands from the Esteo phone app or the HA integration)…"
+    )
+    try:
+        # wait for connect
+        for _ in range(10):
+            await asyncio.sleep(1)
+            if client.connected:
+                break
+        if not client.connected:
+            print("!! not connected yet — TLS/auth errors are printed by paho above")
+        for _ in range(int(minutes * 60)):
+            await asyncio.sleep(1)
+    finally:
+        client.stop()
+    print(f"\n({len(got)} push message(s) received: {got or 'none'})")
+    if not got:
+        print(
+            "No pushes — car may be asleep. Try locking/unlocking from the "
+            "Esteo app while this is running."
+        )
 
 
 async def headless_login(session: aiohttp.ClientSession, phone: str, password: str) -> dict:
@@ -148,37 +202,47 @@ def _print_tsp_response(payload) -> None:
             print(f">> code {code} — NOT a known success code, needs investigation")
 
 
-async def _ensure_task_id(esteo, tsp, vin: str, pin: str, t_user_id=None) -> bool:
+async def _ensure_task_id(esteo, tsp, vin: str, pin: str, t_user_id=None,
+                          quiet: bool = False) -> bool:
     """Check the control PIN → taskId. Tries Esteo backend, falls back to TSP.
 
-    Prints raw responses of both endpoints so their shapes can be verified.
+    Prints raw responses of both endpoints so their shapes can be verified
+    (suppressed with quiet=True — used before every menu command).
     """
     hr("CONTROL PIN CHECK → taskId")
     if esteo is not None:
         try:
-            hr("Esteo backend: POST /telematics/v1/chery/vehicle/check-password "
-               "{password, vin, scene: 0, type: 0}")
+            if not quiet:
+                hr("Esteo backend: POST /telematics/v1/chery/vehicle/check-password "
+                   "{password, vin, scene: 0, type: 0}")
             result = await esteo.check_control_password(vin, pin)
-            print(json.dumps(result, indent=2, ensure_ascii=False)[:1000])
+            if not quiet:
+                print(json.dumps(result, indent=2, ensure_ascii=False)[:1000])
             task_id = result.get("taskId")
             if task_id:
                 tsp.set_task_id(str(task_id))
-                print(f">> taskId obtained: {task_id}")
+                if not quiet:
+                    print(f">> taskId obtained: {task_id}")
                 return True
-            print(">> no taskId in backend response")
+            if not quiet:
+                print(">> no taskId in backend response")
         except Exception as err:  # noqa: BLE001
             print(f">> backend check-password failed: {type(err).__name__}: {err}")
     try:
-        hr("TSP side: POST /asc/controlPasswordManage/checkPassword "
-           "{vin, tUserId, channelId, password, scene, type}")
+        if not quiet:
+            hr("TSP side: POST /asc/controlPasswordManage/checkPassword "
+               "{vin, tUserId, channelId, password, scene, type}")
         result = await tsp.check_password(pin, t_user_id=t_user_id)
-        print(json.dumps(result, indent=2, ensure_ascii=False)[:1000])
+        if not quiet:
+            print(json.dumps(result, indent=2, ensure_ascii=False)[:1000])
         task_id = result.get("taskId")
         if task_id:
             tsp.set_task_id(str(task_id))
-            print(f">> taskId obtained: {task_id}")
+            if not quiet:
+                print(f">> taskId obtained: {task_id}")
             return True
-        print(">> no taskId in TSP response")
+        if not quiet:
+            print(">> no taskId in TSP response")
     except Exception as err:  # noqa: BLE001
         print(f">> TSP check-password failed: {type(err).__name__}: {err}")
     return False
@@ -235,12 +299,25 @@ async def command_menu(esteo, tsp, vin: str, pin_arg: str | None,
             return
         pin = retry
 
+    # menu choices that send a TSP command — these need a FRESH taskId each
+    # time (the TSP rotates the taskId after every command; reusing a consumed
+    # one looks like a replay attack and may trigger a protective unbind)
+    command_choices = {
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
+    }
+
     while True:
         print(MENU)
         choice = input("choice> ").strip().lower()
         try:
             if choice == "q":
                 return
+            if choice in command_choices:
+                if not await _ensure_task_id(
+                    esteo, tsp, vin, pin, t_user_id, quiet=True
+                ):
+                    print(">> no taskId — command aborted (re-check PIN with [p])")
+                    continue
             if choice == "s":
                 hr("Realtime state (POST /asr/manager/realtime)")
                 raw = await tsp.realtime()
@@ -322,6 +399,196 @@ async def command_menu(esteo, tsp, vin: str, pin_arg: str | None,
             print(f"MENU ACTION FAILED: {type(err).__name__}: {err}")
         print("\n(tip: press [s] to poll state and confirm the change took effect)")
 
+async def diagnose(esteo, vin: str) -> None:
+    """Dump every read-only activation-state endpoint (troubleshooting).
+
+    Helps answer: what does the backend think about the telematics binding,
+    the SIM, the shared permissions, and the VIN state — used to decide how
+    to recover a stuck 'activate telematics / already exists' state.
+    """
+    checks = [
+        ("check-vin (GET /vehicle/check-vin)", lambda: esteo.check_vin(vin)),
+        ("vehicle authority (GET /vehicle/authority)", lambda: esteo.get_vehicle_authority(vin)),
+        ("SIM state (GET /vehicle/sim-state)", lambda: esteo.get_sim_state(vin)),
+        ("permissions (GET /vehicle/permissions)", lambda: esteo.get_permissions(vin)),
+        ("remote-control items (GET /vehicle/remote-control/items)", lambda: esteo.get_remote_control_items(vin)),
+        ("task (GET /vehicle/task)", lambda: esteo.get_task(vin)),
+    ]
+    for title, fn in checks:
+        hr(f"DIAGNOSE — {title}")
+        try:
+            data = await fn()
+            print(json.dumps(data, indent=2, ensure_ascii=False)[:2500])
+        except Exception as err:  # noqa: BLE001
+            print(f"FAILED: {type(err).__name__}: {err}")
+    print(
+        "\nPaste this output back for analysis. Recovery options depend on it:\n"
+        "  - binding intact but PIN missing → set PIN via the app or check-password\n"
+        "    scene=1 (SetNonDigitalPass) flow\n"
+        "  - binding half-dead → POST /vehicle/unbind {vin, password} then redo\n"
+        "    activation in the app (it will no longer say 'already exists')"
+    )
+
+
+RECOVER_MENU = """\
+---------------- TELEMATICS RECOVERY MENU ----------------
+  [1] Verify PIN (check-password scene=0) → taskId
+  [2] Change PIN (TSP changePassword — needs taskId from [1])
+  [3] Retrieve/reset PIN (TSP retrievePassword — semantics unclear, dump raw)
+  [4] Try ACTIVATE (POST /telematics/v1/chery/account) — raw error shows
+      the required body fields (NestJS validation)
+  [5] Re-run diagnostics (authority / sim / permissions / …)
+  [6] UNBIND telematics (POST /vehicle/unbind {vin, PIN}) — the app's
+      «Отвязать телематику». Run BEFORE [4] if activate says
+      'already exists'; afterwards a fresh activation can succeed.
+  [7] SHARE-ACCESS re-add (POST /vehicle/authority) — «Поделиться
+      доступом» with one's own phone: may re-create the lost vehicle
+      binding while the telematics account exists.
+  [8] Backend logout (POST /account/logout) — dump response (diagnostic)
+  [q] Quit
+-----------------------------------------------------------"""
+
+
+async def recover_menu(esteo, tsp, vin: str, t_user_id) -> None:
+    """Interactive recovery for a stuck 'activate / already exists' state."""
+    if t_user_id is None:
+        print("No accountId/tUserId — PIN flows need it.")
+        return
+    task_id: str | None = None
+    while True:
+        print(RECOVER_MENU)
+        choice = input("choice> ").strip().lower()
+        try:
+            if choice == "q":
+                return
+            if choice == "1":
+                pin = input("current control PIN> ").strip()
+                hr("Verify PIN (scene=0 RemoteControl)")
+                try:
+                    # backend first (mirrors the app), then TSP side
+                    result = await esteo.check_control_password(vin, pin)
+                    print("backend:", json.dumps(result, indent=2, ensure_ascii=False)[:800])
+                    task_id = result.get("taskId")
+                    if not task_id:
+                        result = await tsp.check_password(pin, t_user_id=t_user_id)
+                        print("TSP:    ", json.dumps(result, indent=2, ensure_ascii=False)[:800])
+                        task_id = result.get("taskId")
+                    print(f">> taskId: {task_id}" if task_id else ">> no taskId (PIN wrong or TSP account gone)")
+                except Exception as err:  # noqa: BLE001
+                    print(f"FAILED: {type(err).__name__}: {err}")
+            elif choice == "2":
+                if not task_id:
+                    print("Run [1] first — changePassword needs a taskId.")
+                    continue
+                new_pin = input("NEW control PIN> ").strip()
+                hr("Change PIN (TSP changePassword)")
+                try:
+                    payload = await tsp.change_password(new_pin, t_user_id, task_id)
+                    print(json.dumps(payload, indent=2, ensure_ascii=False)[:800])
+                except Exception as err:  # noqa: BLE001
+                    print(f"FAILED: {type(err).__name__}: {err}")
+            elif choice == "3":
+                pin = input("PIN to send (current)> ").strip()
+                hr("Retrieve/reset PIN (TSP retrievePassword)")
+                try:
+                    payload = await tsp.retrieve_password(pin, t_user_id)
+                    print(json.dumps(payload, indent=2, ensure_ascii=False)[:800])
+                except Exception as err:  # noqa: BLE001
+                    print(f"FAILED: {type(err).__name__}: {err}")
+            elif choice == "4":
+                skeleton = json.dumps(
+                    {
+                        "vin": vin,
+                        "phone": "+7…",
+                        "password": "PIN",
+                        "language": "RU",
+                        "isPrimary": True,
+                    },
+                    ensure_ascii=False,
+                )
+                body_s = input(
+                    f"activate body JSON (Enter for skeleton {skeleton})> "
+                ).strip()
+                try:
+                    body = (
+                        json.loads(body_s)
+                        if body_s
+                        else json.loads(skeleton)
+                    )
+                except json.JSONDecodeError as err:
+                    print(f"invalid JSON: {err}")
+                    continue
+                hr(f"ACTIVATE (POST /telematics/v1/chery/account) body={body}")
+                try:
+                    payload = await esteo.activate_telematics(body)
+                    print(json.dumps(payload, indent=2, ensure_ascii=False)[:1500])
+                except Exception as err:  # noqa: BLE001
+                    print(f"FAILED: {type(err).__name__}: {err}")
+                    print(">> the validation error above lists the required fields")
+            elif choice == "5":
+                await diagnose(esteo, vin)
+            elif choice == "6":
+                pin = input(
+                    "control PIN (the one set at telematics activation)> "
+                ).strip()
+                confirm = input(
+                    "This performs the app's «Отвязать телематику» (full "
+                    "deactivation). Continue? [y/N]> "
+                ).strip().lower()
+                if confirm != "y":
+                    print("aborted")
+                    continue
+                hr("UNBIND telematics (POST /telematics/v1/chery/vehicle/unbind)")
+                try:
+                    payload = await esteo.unbind_telematics(vin, pin)
+                    print(json.dumps(payload, indent=2, ensure_ascii=False)[:1000])
+                    print(">> if successful, now run [4] ACTIVATE for a clean "
+                          "re-activation (then [5] to verify)")
+                except Exception as err:  # noqa: BLE001
+                    print(f"FAILED: {type(err).__name__}: {err}")
+            elif choice == "7":
+                skeleton = json.dumps(
+                    {
+                        "phone": "+7…",
+                        "userId": None,
+                        "password": "PIN",
+                        "vin": vin,
+                        "authorityList": None,
+                        "startTime": None,
+                        "endTime": None,
+                    },
+                    ensure_ascii=False,
+                )
+                body_s = input(
+                    f"authority body JSON (Enter for skeleton {skeleton})> "
+                ).strip()
+                try:
+                    body = (
+                        json.loads(body_s) if body_s else json.loads(skeleton)
+                    )
+                except json.JSONDecodeError as err:
+                    print(f"invalid JSON: {err}")
+                    continue
+                hr("SHARE-ACCESS re-add (POST /telematics/v1/chery/vehicle/authority)")
+                try:
+                    payload = await esteo.add_vehicle_authority(body)
+                    print(json.dumps(payload, indent=2, ensure_ascii=False)[:1500])
+                except Exception as err:  # noqa: BLE001
+                    print(f"FAILED: {type(err).__name__}: {err}")
+                    print(">> the validation error above lists the required fields")
+            elif choice == "8":
+                hr("Backend logout (POST /telematics/v1/chery/account/logout)")
+                try:
+                    payload = await esteo.telematics_logout()
+                    print(json.dumps(payload, indent=2, ensure_ascii=False)[:800])
+                except Exception as err:  # noqa: BLE001
+                    print(f"FAILED: {type(err).__name__}: {err}")
+            else:
+                print("unknown choice")
+        except Exception as err:  # noqa: BLE001
+            print(f"MENU ACTION FAILED: {type(err).__name__}: {err}")
+
+
 async def run(args: argparse.Namespace) -> int:
     # Login session needs unsafe cookie jar (redirect chain goes via HTTP)
     import aiohttp as _aiohttp
@@ -368,6 +635,16 @@ async def run(args: argparse.Namespace) -> int:
             print("No userToken returned — cannot continue.")
             return 1
         account_id = creds.get("accountId")
+        if not account_id:
+            # login_tsp already tried the account-info endpoint internally —
+            # show the raw response so the shape can be calibrated if needed
+            hr("STEP 4b — Account info (GET /telematics/v1/chery/account)")
+            try:
+                info = await esteo.get_account_info()
+                print(json.dumps(info, indent=2, ensure_ascii=False)[:1500])
+                account_id = info.get("accountId") or info.get("tUserId")
+            except Exception as err:  # noqa: BLE001
+                print(f"(account info failed: {err})")
         t_user_id = None
         if account_id is not None:
             try:
@@ -394,6 +671,10 @@ async def run(args: argparse.Namespace) -> int:
                 vin = input("No VIN found in garage — enter VIN manually: ").strip()
         vin = vin.strip().upper()
 
+        if args.diagnose:
+            await diagnose(esteo, vin)
+            return 0
+
         hr("STEP 5 — Task info (GET /chery/vehicle/task?vin=…)")
         try:
             task = await esteo.get_task(vin)
@@ -402,6 +683,10 @@ async def run(args: argparse.Namespace) -> int:
             print(f"(task query failed: {err})")
 
         tsp = api.CheryTspClient(session, vin, lambda: user_token)
+
+        if args.recover:
+            await recover_menu(esteo, tsp, vin, t_user_id)
+            return 0
 
         async def poll_once() -> None:
             hr("STEP 6 — Realtime state (POST /asr/manager/realtime)")
@@ -412,6 +697,13 @@ async def run(args: argparse.Namespace) -> int:
             print_state(models.VehicleState.from_data_pool(raw))
 
         await poll_once()
+
+        if args.mqtt:
+            if not account_id:
+                print("No accountId in TSP credentials — cannot derive MQTT login.")
+                return 1
+            await mqtt_listen(account_id, vin)
+            return 0
 
         if args.commands:
             await command_menu(esteo, tsp, vin, args.pin, t_user_id=t_user_id)
@@ -450,6 +742,18 @@ def main() -> int:
     parser.add_argument(
         "--commands", action="store_true",
         help="open the interactive remote-control test menu (Phase 2 verification)",
+    )
+    parser.add_argument(
+        "--mqtt", action="store_true",
+        help="connect to the Chery push broker (mutual TLS) and dump messages for ~3 min",
+    )
+    parser.add_argument(
+        "--diagnose", action="store_true",
+        help="dump read-only activation-state endpoints (authority, SIM, permissions, …)",
+    )
+    parser.add_argument(
+        "--recover", action="store_true",
+        help="interactive recovery menu for a stuck 'activate / already exists' state",
     )
     parser.add_argument(
         "--pin", help="control PIN for remote commands (else prompted interactively)"

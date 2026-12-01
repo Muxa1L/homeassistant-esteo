@@ -62,6 +62,7 @@
         "data": {
           "scan_interval": "Polling interval (seconds)",
           "control_pin": "Control PIN (for remote commands)",
+          "enable_mqtt": "Enable MQTT push updates (experimental — may conflict with the Esteo phone app)",
           "user_token": "New TSP user token (direct mode)"
         }
       }
